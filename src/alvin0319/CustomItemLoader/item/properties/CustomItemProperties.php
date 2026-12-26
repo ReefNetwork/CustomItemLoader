@@ -24,6 +24,7 @@ use alvin0319\CustomItemLoader\item\properties\component\CooldownComponent;
 use alvin0319\CustomItemLoader\item\properties\component\DiggerComponent;
 use alvin0319\CustomItemLoader\item\properties\component\DisplayNameComponent;
 use alvin0319\CustomItemLoader\item\properties\component\DurableComponent;
+use alvin0319\CustomItemLoader\item\properties\component\ExtraDiggerSpeedComponent;
 use alvin0319\CustomItemLoader\item\properties\component\FoodComponent;
 use alvin0319\CustomItemLoader\item\properties\component\IdentifierComponent;
 use alvin0319\CustomItemLoader\item\properties\component\ItemPropertiesComponent;
@@ -35,7 +36,9 @@ use pocketmine\item\Item;
 use pocketmine\item\ItemTypeIds;
 use pocketmine\nbt\tag\ByteTag;
 use pocketmine\nbt\tag\CompoundTag;
+use pocketmine\nbt\tag\FloatTag;
 use pocketmine\nbt\tag\IntTag;
+use pocketmine\nbt\tag\ListTag;
 use pocketmine\nbt\tag\StringTag;
 use function is_numeric;
 
@@ -119,11 +122,11 @@ final class CustomItemProperties{
 		$this->rootNBT = CompoundTag::create()
 			->setTag(Component::TAG_COMPONENTS, CompoundTag::create());
 
-		$id = ItemTypeIds::newId();
+		$id = (isset($data["id"]) && is_numeric($data["id"])) ? (int) $data["id"] : ItemTypeIds::newId();
 
 		$namespace = (string) $data["namespace"];
 
-		$runtimeId = $id + ($id > 0 ? 5000 : -5000);
+		$runtimeId = $id + 25000;
 
 		$this->id = $id;
 		$this->runtimeId = $runtimeId;
@@ -158,6 +161,7 @@ final class CustomItemProperties{
 		}
 		if(isset($data["max_stack_size"])){
 			$itemPropertiesComponent->addComponent("max_stack_size", new IntTag($data["max_stack_size"]));
+			$this->max_stack_size = (int) $data["max_stack_size"];
 		}
 //		if(isset($data["mining_speed"])){
 //			$this->setMiningSpeed($data["mining_speed"]);
@@ -208,6 +212,36 @@ final class CustomItemProperties{
 			$this->setTool($data["tool"]);
 			$this->setBlockToolType($data["tool_type"]);
 			$this->setBlockToolHarvestLevel($data["tool_tier"]);
+
+			// Reef: legacy flat "mining_speed" + "tool_type" (without an explicit "dig" block)
+			// still needs a minecraft:digger component for the client to recognize the tool,
+			// plus the extra per-block speeds historically carried in ToolDigger.
+			if(!isset($data["dig"]) && isset($data["mining_speed"])){
+				$speed = (int) $data["mining_speed"];
+				$this->mining_speed = $speed;
+
+				$blockTags = match ((int) $data["tool_type"]){
+					BlockToolType::SHOVEL => ["dirt", "sand", "gravel", "snow"],
+					BlockToolType::PICKAXE => ["stone", "metal", "diamond_pick_diggable", "rail", "mob_spawner"],
+					BlockToolType::AXE => ["wood", "pumpkin", "plant", "text_sign"],
+					default => [],
+				};
+
+				if(count($blockTags) > 0){
+					$this->addComponent(new DiggerComponent($speed, $blockTags));
+				}
+
+				$extraBlocks = match ((int) $data["tool_type"]){
+					BlockToolType::SHOVEL => ToolDigger::SHOVEL,
+					BlockToolType::PICKAXE => ToolDigger::PICKAXE,
+					BlockToolType::AXE => ToolDigger::AXE,
+					BlockToolType::HOE => ToolDigger::HOE,
+					default => [],
+				};
+				if(count($extraBlocks) > 0){
+					$this->addComponent(new ExtraDiggerSpeedComponent($speed, $extraBlocks));
+				}
+			}
 		}
 		if(isset($data["durable"])){
 			if(!isset($data["max_durability"])){
@@ -227,6 +261,13 @@ final class CustomItemProperties{
 			}
 			$this->addComponent(new DiggerComponent((int) $data["dig"]["speed"], $data["dig"]["block_tags"]));
 			$this->mining_speed = (int) $data["dig"]["speed"];
+		}
+
+		if(isset($data["render_offset"])){
+			if(!isset($data["render_offset"]["size"])){
+				throw new InvalidArgumentException("Property 'render_offset' must have size");
+			}
+			$this->setRenderOffsets((int) $data["render_offset"]["size"]);
 		}
 
 		$this->addComponent($itemPropertiesComponent);
@@ -405,6 +446,65 @@ final class CustomItemProperties{
 	 */
 	public function setAttackPoints(int $attack_points) : void{
 		$this->attack_points = $attack_points;
+	}
+
+	/**
+	 * Sets the render offsets of item
+	 *
+	 * Usually used to manually set the render offset when item texture is not following official minecraft PNG size.
+	 *
+	 * @param int $pngSize
+	 *
+	 * @return void
+	 */
+	public function setRenderOffsets(int $pngSize) : void{
+		[$x, $y, $z] = $this->calculateOffset($pngSize);
+		$this->rootNBT->getCompoundTag(Component::TAG_COMPONENTS)?->setTag("minecraft:render_offsets", CompoundTag::create()
+			->setTag("main_hand", CompoundTag::create()
+				->setTag("first_person", CompoundTag::create()
+					->setTag("scale", new ListTag([
+						new FloatTag($x / 2),
+						new FloatTag($y / 2),
+						new FloatTag($z / 2)
+					]))
+				)
+				->setTag("third_person", CompoundTag::create()
+					->setTag("scale", new ListTag([
+						new FloatTag($x),
+						new FloatTag($y),
+						new FloatTag($z)
+					]))
+				)
+			)
+			->setTag("off_hand", CompoundTag::create()
+				->setTag("first_person", CompoundTag::create()
+					->setTag("scale", new ListTag([
+						new FloatTag($x / 2),
+						new FloatTag($y / 2),
+						new FloatTag($z / 2)
+					]))
+				)
+				->setTag("third_person", CompoundTag::create()
+					->setTag("scale", new ListTag([
+						new FloatTag($x),
+						new FloatTag($y),
+						new FloatTag($z)
+					]))
+				)
+			)
+		);
+	}
+
+	private function calculateOffset(int $size) : array{
+		if(!$this->hand_equipped){
+			[$x, $y, $z] = [0.075, 0.125, 0.075];
+		}else{
+			[$x, $y, $z] = [0.1, 0.1, 0.1];
+		}
+		$newX = $x / ($size / 16);
+		$newY = $y / ($size / 16);
+		$newZ = $z / ($size / 16);
+		return [$newX, $newY, $newZ];
 	}
 
 	public function getNbt(bool $rebuild = false) : CompoundTag{
